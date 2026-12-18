@@ -1,4 +1,11 @@
-import type { Address, DigestThread, Email, GraphMessage } from "../types";
+import type {
+  Address,
+  ConversationStatus,
+  DigestThread,
+  Email,
+  GraphMessage,
+  RecipientRole,
+} from "../types";
 import { getGraphToken } from "./auth";
 import { env } from "./env";
 import { FIXTURE_MESSAGES, FIXTURE_SENT } from "./fixtures";
@@ -104,11 +111,8 @@ export async function listSent(days: number, max: number): Promise<GraphMessage[
   return fetchPaged<GraphMessage>(url, max, { headers: TEXT_BODY });
 }
 
-/**
- * Saves a reply draft in Drafts. Never sends. Pass `to` for a follow-up on the user's own sent
- * email, so the draft goes to its original recipients instead of back to the user.
- */
-export async function createReplyDraft(
+async function replyTo(
+  action: "createReply" | "reply",
   messageId: string,
   comment: string,
   to?: Pick<GraphMessage, "toRecipients" | "ccRecipients">
@@ -118,12 +122,29 @@ export async function createReplyDraft(
     toRecipients: to.toRecipients ?? [],
     ccRecipients: to.ccRecipients ?? [],
   };
-  await graphFetch(`/me/messages/${encodeURIComponent(messageId)}/createReply`, {
+  await graphFetch(`/me/messages/${encodeURIComponent(messageId)}/${action}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(message ? { comment, message } : { comment }),
   });
 }
+
+/**
+ * Saves a reply draft in Drafts. Never sends. Pass `to` for a follow-up on the user's own sent
+ * email, so the draft goes to its original recipients instead of back to the user.
+ */
+export const createReplyDraft = (
+  messageId: string,
+  comment: string,
+  to?: Pick<GraphMessage, "toRecipients" | "ccRecipients">
+) => replyTo("createReply", messageId, comment, to);
+
+/** Sends the reply at once (needs Mail.Send). Only call it after the user confirms. `to` as above. */
+export const sendReply = (
+  messageId: string,
+  comment: string,
+  to?: Pick<GraphMessage, "toRecipients" | "ccRecipients">
+) => replyTo("reply", messageId, comment, to);
 
 /** Outlook category that marks a conversation as ignored. It lives in the mailbox, so it is permanent and per user. */
 export const IGNORED_CATEGORY = "Mail Assistant: Ignored";
@@ -310,14 +331,46 @@ export function followUpThreads(
   for (const [conversationId, msgs] of groups) {
     msgs.sort((a, b) => sentAt(a).localeCompare(sentAt(b)));
     const latest = msgs[msgs.length - 1];
-    if (!toOthers(latest) || (lastIncoming.get(conversationId) ?? "") >= sentAt(latest)) continue;
+    const answeredAt = lastIncoming.get(conversationId) ?? "";
+    if (!toOthers(latest) || answeredAt >= sentAt(latest)) continue;
     out.push({
       kind: "sent",
       conversationId,
       latest,
       messageCount: msgs.length,
+      unanswered: msgs.filter((m) => sentAt(m) > answeredAt).length,
       email: { ...toEmail(latest), body: threadBody(msgs, maxBodyChars) },
     });
   }
   return out.sort((a, b) => sentAt(b.latest).localeCompare(sentAt(a.latest)));
+}
+
+/**
+ * Where the user sits on a received message.
+ * shortcut: mail that reached the user through a distribution list or alias counts as "bcc";
+ * resolve list membership if users hit this.
+ */
+export function recipientRole(m: GraphMessage, me: string): RecipientRole {
+  const meLc = me.toLowerCase();
+  const has = (rs?: { emailAddress: Address }[]) =>
+    !!rs?.some((r) => r.emailAddress?.address?.toLowerCase() === meLc);
+  return has(m.toRecipients) ? "to" : has(m.ccRecipients) ? "cc" : "bcc";
+}
+
+/** How long a sent email may go unanswered before the assistant asks for a follow-up. */
+export const FOLLOW_UP_AFTER_MS = 2 * 86_400_000;
+
+/**
+ * Inbox threads always end with someone else's message (answered ones are dropped), so they
+ * need a reply or nothing. Sent threads end with the user's own unanswered message(s).
+ */
+export function conversationStatus(
+  t: DigestThread,
+  needsReply: boolean,
+  now = Date.now()
+): ConversationStatus {
+  if (!needsReply) return "done";
+  if (t.kind === "inbox") return "reply";
+  if (now - Date.parse(sentAt(t.latest)) >= FOLLOW_UP_AFTER_MS) return "followup";
+  return (t.unanswered ?? 1) > 1 ? "followup_sent" : "waiting";
 }

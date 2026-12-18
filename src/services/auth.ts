@@ -6,7 +6,7 @@ import {
 } from "@azure/msal-browser";
 import { env } from "./env";
 
-export const GRAPH_SCOPES = ["User.Read", "Mail.ReadWrite"];
+export const GRAPH_SCOPES = ["User.Read", "Mail.ReadWrite", "Mail.Send"];
 export const apiScopes = () => [`api://${env.clientId}/access_as_user`];
 /** "common": work/school accounts of the allowed tenant plus personal Microsoft accounts (backend enforces the tenant list). */
 export const AUTHORITY = "https://login.microsoftonline.com/common";

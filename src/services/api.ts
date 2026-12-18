@@ -108,16 +108,3 @@ export const analyzeBatch = (
     { threads, settings: aiSettings(s), mode },
     signal
   );
-
-export const digestOverview = (
-  items: {
-    subject: string;
-    from: string;
-    summary: string;
-    priority: string;
-    category: string;
-    needsReply: boolean;
-    followUp?: boolean;
-  }[],
-  signal?: AbortSignal
-) => postJson<{ markdown: string }>("/digest/overview", { items }, signal);

@@ -1,4 +1,5 @@
 import {
+  Badge,
   Body1,
   Button,
   Caption1,
@@ -19,28 +20,38 @@ import {
   Option,
   ProgressBar,
   Select,
-  Switch,
   Textarea,
   tokens,
 } from "@fluentui/react-components";
-import { DocumentEditRegular, EyeOffRegular, OpenRegular } from "@fluentui/react-icons";
-import { useMemo, useRef, useState } from "react";
-import { analyzeBatch, digestOverview, type BatchResult } from "../../services/api";
 import {
+  DocumentEditRegular,
+  EyeOffRegular,
+  OpenRegular,
+  SendRegular,
+} from "@fluentui/react-icons";
+import { useMemo, useRef, useState } from "react";
+import { analyzeBatch, type BatchResult } from "../../services/api";
+import {
+  conversationStatus,
   createReplyDraft,
   followUpThreads,
   groupThreads,
   listInbox,
   listSent,
+  recipientRole,
+  sendReply,
   setIgnored,
 } from "../../services/graph";
 import { myAddress, openMessage } from "../../services/office";
 import {
   CATEGORIES,
   type Category,
+  type ConversationStatus,
   type DigestResult,
   type DigestThread,
+  type GraphMessage,
   type Priority,
+  type RecipientRole,
   type Settings,
 } from "../../types";
 import {
@@ -48,23 +59,38 @@ import {
   Empty,
   ErrorBar,
   Loading,
-  Markdown,
   PriorityBadge,
-  Section,
   useStyles,
 } from "../components/common";
 
 const BATCH = 10;
 const RANK: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
 const PRIORITIES: Priority[] = ["high", "medium", "low"];
-/** Hidden by default and never fed into the overview. */
+/** Hidden by default. */
 const NOISE: Category[] = ["newsletter_or_promo", "notification", "spam"];
-const KINDS: [DigestThread["kind"], string][] = [
-  ["inbox", "Received"],
-  ["sent", "Sent, awaiting reply"],
+const KINDS: DigestThread["kind"][] = ["inbox", "sent"];
+const STATUSES: [ConversationStatus, string][] = [
+  ["reply", "Reply required"],
+  ["followup", "Follow-up required"],
+  ["waiting", "Waiting for their response"],
+  ["followup_sent", "Follow-up sent"],
+  ["done", "Completed / no action"],
+];
+const STATUS_COLOR = {
+  reply: "danger",
+  followup: "warning",
+  waiting: "informative",
+  followup_sent: "brand",
+  done: "success",
+} as const;
+const ROLES: [RecipientRole, string][] = [
+  ["to", "To"],
+  ["cc", "CC"],
+  ["bcc", "BCC"],
 ];
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const modeOf = (t: DigestThread) => (t.kind === "sent" ? "followup" : "inbox");
+const at = (m: GraphMessage) => m.sentDateTime ?? m.receivedDateTime;
 
 // Cards flow into columns when the user widens the task pane.
 const useGrid = makeStyles({
@@ -74,17 +100,36 @@ const useGrid = makeStyles({
     gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 360px), 1fr))",
     alignItems: "start",
   },
+  summary: {
+    display: "-webkit-box",
+    WebkitLineClamp: 5,
+    WebkitBoxOrient: "vertical",
+    overflow: "hidden",
+  },
 });
 
 type Row = {
   thread: DigestThread;
   result?: BatchResult;
   draft?: "saving" | "saved" | string;
+  /** "sending", "sent" or an error message. */
+  sent?: string;
   ignored?: boolean;
   /** "saving" or an error message. */
   ignoreStatus?: string;
 };
 const ok = (r?: BatchResult): r is DigestResult => !!r && !("error" in r);
+/** A reply sent from the card moves the conversation on without re-analysis. */
+const statusOf = (r: Row, res: DigestResult): ConversationStatus =>
+  r.sent === "sent"
+    ? r.thread.kind === "sent"
+      ? "followup_sent"
+      : "waiting"
+    : conversationStatus(r.thread, res.needsReply);
+/** Who the reply goes to, for the send confirmation. */
+const recipients = (t: DigestThread) =>
+  (t.kind === "sent" ? t.email.to : [t.email.from]).map((a) => a.name || a.address).join(", ") ||
+  "(no recipients)";
 
 export function Digest({ settings }: { settings: Settings }) {
   const s = useStyles();
@@ -94,20 +139,17 @@ export function Digest({ settings }: { settings: Settings }) {
   const [error, setError] = useState<string>();
   const [rows, setRows] = useState<Row[]>([]);
   const [progress, setProgress] = useState(0);
-  const [overview, setOverview] = useState<{
-    markdown?: string;
-    error?: string;
-    loading?: boolean;
-  }>({});
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirm, setConfirm] = useState(false);
+  const [sendTarget, setSendTarget] = useState<Row>();
   const [filters, setFilters] = useState({
-    needsReply: true,
     unread: false,
+    hours: 0, // 0 = whole range
+    statuses: STATUSES.map(([v]) => v).filter((v) => v !== "done") as string[],
+    roles: ROLES.map(([v]) => v) as string[],
     priorities: PRIORITIES as string[],
     categories: CATEGORIES.filter((c) => !NOISE.includes(c)) as string[],
-    kinds: KINDS.map(([k]) => k) as string[],
   });
   const ctrl = useRef<AbortController>();
 
@@ -119,7 +161,6 @@ export function Digest({ settings }: { settings: Settings }) {
     const ac = (ctrl.current = new AbortController());
     setError(undefined);
     setRows([]);
-    setOverview({});
     setEdits({});
     setSelected(new Set());
     setProgress(0);
@@ -141,11 +182,10 @@ export function Digest({ settings }: { settings: Settings }) {
 
     // Each batch holds one kind only: the backend uses a different prompt for sent follow-ups.
     const chunks: DigestThread[][] = [];
-    for (const [kind] of KINDS) {
+    for (const kind of KINDS) {
       const list = threads.filter((t) => t.kind === kind);
       for (let i = 0; i < list.length; i += BATCH) chunks.push(list.slice(i, i + BATCH));
     }
-    const results: DigestResult[] = [];
     let done = 0;
     for (const chunk of chunks) {
       if (ac.signal.aborted) break;
@@ -167,42 +207,10 @@ export function Digest({ settings }: { settings: Settings }) {
           byId.has(r.thread.email.id) ? { ...r, result: byId.get(r.thread.email.id) } : r
         )
       );
-      results.push(...out.filter(ok));
       setProgress((done += chunk.length));
     }
     if (ac.signal.aborted) return;
     setPhase("done");
-    const relevant = results.filter((r) => !NOISE.includes(r.category));
-    if (relevant.length) void loadOverview(threads, relevant, ac.signal);
-  }
-
-  async function loadOverview(
-    threads: DigestThread[],
-    results: DigestResult[],
-    signal?: AbortSignal
-  ) {
-    setOverview({ loading: true });
-    const byId = new Map(threads.map((t) => [t.email.id, t]));
-    try {
-      const { markdown } = await digestOverview(
-        results.map((r) => {
-          const t = byId.get(r.id)!;
-          return {
-            subject: t.email.subject,
-            from: t.email.from.name || t.email.from.address,
-            summary: r.summary,
-            priority: r.priority,
-            category: r.category,
-            needsReply: r.needsReply,
-            followUp: t.kind === "sent",
-          };
-        }),
-        signal
-      );
-      setOverview({ markdown });
-    } catch (e) {
-      setOverview({ error: errMsg(e) });
-    }
   }
 
   async function retryOne(row: Row) {
@@ -218,18 +226,28 @@ export function Digest({ settings }: { settings: Settings }) {
   const replyText = (r: Row) =>
     edits[r.thread.conversationId] ?? (ok(r.result) ? r.result.replyDraft : "");
 
+  const me = myAddress();
   const visible = useMemo(() => {
+    const now = Date.now();
     return rows
       .filter((r) => {
         if (r.ignored) return true; // stays in place so Undo is reachable
         const res = ok(r.result) ? r.result : undefined;
-        if (!filters.kinds.includes(r.thread.kind)) return false;
-        if (filters.unread && r.thread.latest.isRead) return false;
+        const m = r.thread.latest;
+        if (filters.unread && m.isRead) return false;
+        if (filters.hours && now - Date.parse(at(m)) > filters.hours * 3_600_000) return false;
+        // Narrowing by To/CC/BCC means "mail sent to me", so the user's own sent threads drop out.
+        if (
+          filters.roles.length < ROLES.length &&
+          (r.thread.kind === "sent" || !filters.roles.includes(recipientRole(m, me)))
+        )
+          return false;
         const all =
+          filters.statuses.length === STATUSES.length &&
           filters.priorities.length === PRIORITIES.length &&
           filters.categories.length === CATEGORIES.length;
-        if (!res) return !filters.needsReply && all;
-        if (filters.needsReply && !res.needsReply) return false;
+        if (!res) return all;
+        if (!filters.statuses.includes(statusOf(r, res))) return false;
         if (!filters.priorities.includes(res.priority)) return false;
         if (!filters.categories.includes(res.category)) return false;
         return true;
@@ -242,7 +260,7 @@ export function Digest({ settings }: { settings: Settings }) {
           b.thread.latest.receivedDateTime.localeCompare(a.thread.latest.receivedDateTime)
         );
       });
-  }, [rows, filters]);
+  }, [rows, filters, me]);
 
   const selectedRows = rows.filter(
     (r) => selected.has(r.thread.conversationId) && !r.ignored && replyText(r).trim()
@@ -267,6 +285,23 @@ export function Digest({ settings }: { settings: Settings }) {
     setSelected(new Set());
   }
 
+  async function send(r: Row) {
+    setSendTarget(undefined);
+    const id = r.thread.conversationId;
+    patch(id, { sent: "sending" });
+    try {
+      await sendReply(
+        r.thread.latest.id,
+        replyText(r),
+        r.thread.kind === "sent" ? r.thread.latest : undefined
+      );
+      patch(id, { sent: "sent" });
+      toggle(id, false);
+    } catch (e) {
+      patch(id, { sent: `Failed: ${errMsg(e)}` });
+    }
+  }
+
   async function ignore(row: Row, on: boolean) {
     const id = row.thread.conversationId;
     patch(id, { ignoreStatus: "saving" });
@@ -288,9 +323,12 @@ export function Digest({ settings }: { settings: Settings }) {
     });
 
   const busy = phase === "fetching" || phase === "analyzing";
-  const needsReplyCount = rows.filter(
-    (r) => !r.ignored && ok(r.result) && r.result.needsReply
-  ).length;
+  const counts: Record<string, number> = {};
+  for (const r of rows)
+    if (!r.ignored && ok(r.result)) {
+      const st = statusOf(r, r.result);
+      counts[st] = (counts[st] ?? 0) + 1;
+    }
 
   return (
     <div className={s.stack}>
@@ -335,24 +373,24 @@ export function Digest({ settings }: { settings: Settings }) {
         <Empty title="Nothing to review">No threads in this range that still need you.</Empty>
       )}
 
-      {(overview.loading || overview.markdown || overview.error) && (
-        <Card>
-          <Section title="Overview">
-            {overview.loading && <Loading label="Writing overview…" />}
-            {overview.error && <ErrorBar error={overview.error} />}
-            {overview.markdown && <Markdown text={overview.markdown} />}
-          </Section>
-        </Card>
-      )}
-
       {rows.length > 0 && (
         <>
           <div className={s.row}>
-            <Switch
-              checked={filters.needsReply}
-              onChange={(_, d) => setFilters((f) => ({ ...f, needsReply: d.checked }))}
-              label={`Needs reply or follow-up only (${needsReplyCount})`}
+            <MultiSelect
+              label="Statuses"
+              options={STATUSES.map(([v, l]) => [v, `${l} (${counts[v] ?? 0})`])}
+              value={filters.statuses}
+              onChange={(statuses) => setFilters((f) => ({ ...f, statuses }))}
             />
+            <Select
+              aria-label="Time filter"
+              value={String(filters.hours)}
+              onChange={(_, d) => setFilters((f) => ({ ...f, hours: Number(d.value) }))}
+            >
+              <option value="0">Whole range</option>
+              <option value="24">Last 24 hours</option>
+              <option value="48">Last 48 hours</option>
+            </Select>
             <Checkbox
               checked={filters.unread}
               onChange={(_, d) => setFilters((f) => ({ ...f, unread: !!d.checked }))}
@@ -361,10 +399,10 @@ export function Digest({ settings }: { settings: Settings }) {
           </div>
           <div className={s.row}>
             <MultiSelect
-              label="Emails"
-              options={KINDS}
-              value={filters.kinds}
-              onChange={(kinds) => setFilters((f) => ({ ...f, kinds }))}
+              label="Recipient fields"
+              options={ROLES.map(([v, l]) => [v, `I'm in ${l}`])}
+              value={filters.roles}
+              onChange={(roles) => setFilters((f) => ({ ...f, roles }))}
             />
             <MultiSelect
               label="Priorities"
@@ -403,10 +441,29 @@ export function Digest({ settings }: { settings: Settings }) {
             onSelect={(on) => toggle(r.thread.conversationId, on)}
             onRetry={() => retryOne(r)}
             onIgnore={(on) => ignore(r, on)}
+            onSend={() => setSendTarget(r)}
             pending={busy && !r.result}
           />
         ))}
       </div>
+
+      <Dialog open={!!sendTarget} onOpenChange={(_, d) => !d.open && setSendTarget(undefined)}>
+        <DialogSurface>
+          <DialogBody>
+            <DialogTitle>Send reply</DialogTitle>
+            <DialogContent>
+              Send this reply to {sendTarget && recipients(sendTarget.thread)} now? It goes out
+              right away and can’t be undone.
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={() => setSendTarget(undefined)}>Cancel</Button>
+              <Button appearance="primary" onClick={() => sendTarget && send(sendTarget)}>
+                Send
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
 
       <Dialog open={confirm} onOpenChange={(_, d) => setConfirm(d.open)}>
         <DialogSurface>
@@ -470,18 +527,19 @@ function DigestCard(props: {
   onSelect: (on: boolean) => void;
   onRetry: () => void;
   onIgnore: (on: boolean) => void;
+  onSend: () => void;
   pending: boolean;
 }) {
   const s = useStyles();
-  const [open, setOpen] = useState(false);
-  const { thread, result, draft, ignored, ignoreStatus } = props.row;
+  const grid = useGrid();
+  const { thread, result, draft, sent: sendStatus, ignored, ignoreStatus } = props.row;
   const m = thread.latest;
   const res = ok(result) ? result : undefined;
   const sent = thread.kind === "sent";
-  const sender = sent
-    ? "To: " + (thread.email.to.map((a) => a.name || a.address).join(", ") || "(no recipients)")
-    : thread.email.from.name || thread.email.from.address;
-  const date = new Date(m.sentDateTime ?? m.receivedDateTime).toLocaleDateString(undefined, {
+  const sender = sent ? "To: " + recipients(thread) : recipients(thread);
+  const status = res && statusOf(props.row, res);
+  const sending = sendStatus === "sending";
+  const date = new Date(at(m)).toLocaleDateString(undefined, {
     month: "short",
     day: "numeric",
   });
@@ -510,7 +568,7 @@ function DigestCard(props: {
         <Checkbox
           aria-label="Select for bulk drafts"
           checked={props.selected}
-          disabled={!props.reply || draft === "saved"}
+          disabled={!props.reply || draft === "saved" || sendStatus === "sent"}
           onChange={(_, d) => props.onSelect(!!d.checked)}
         />
         <div className={s.grow}>
@@ -523,6 +581,11 @@ function DigestCard(props: {
             {thread.messageCount > 1 ? ` · ${thread.messageCount} msgs` : ""}
           </Caption1>
         </div>
+        {status && (
+          <Badge appearance="filled" color={STATUS_COLOR[status]}>
+            {STATUSES.find(([v]) => v === status)![1]}
+          </Badge>
+        )}
         {res && <PriorityBadge priority={res.priority} />}
       </div>
 
@@ -532,12 +595,19 @@ function DigestCard(props: {
       )}
       {res && (
         <>
-          <Body1>{res.summary}</Body1>
-          <Caption1 className={s.muted}>
-            {sent ? "Sent · awaiting reply · " : ""}
-            {categoryLabel(res.category)}
-            {res.needsReply ? (sent ? " · needs follow-up" : " · needs reply") : ""}
-          </Caption1>
+          <Body1 className={grid.summary} title={res.summary}>
+            {res.summary}
+          </Body1>
+          <Caption1 className={s.muted}>{categoryLabel(res.category)}</Caption1>
+          <Textarea
+            aria-label={sent ? "Suggested follow-up" : "Suggested reply"}
+            placeholder="No reply suggested. Type one to send it."
+            value={props.reply}
+            onChange={(_, d) => props.onReplyChange(d.value)}
+            readOnly={sending || sendStatus === "sent"}
+            rows={5}
+            resize="vertical"
+          />
         </>
       )}
 
@@ -545,14 +615,15 @@ function DigestCard(props: {
         <Button size="small" icon={<OpenRegular />} onClick={() => openMessage(m.id, m.webLink)}>
           Open email
         </Button>
-        {res?.needsReply && (
+        {res && (
           <Button
             size="small"
-            appearance="subtle"
-            onClick={() => setOpen(!open)}
-            aria-expanded={open}
+            appearance="primary"
+            icon={<SendRegular />}
+            disabled={!props.reply.trim() || sending || sendStatus === "sent"}
+            onClick={props.onSend}
           >
-            {open ? "Hide" : sent ? "Suggested follow-up" : "Suggested reply"}
+            {sending ? "Sending…" : "Send"}
           </Button>
         )}
         <Button
@@ -571,16 +642,12 @@ function DigestCard(props: {
             {draft === "saving" ? "Saving draft…" : draft === "saved" ? "Draft saved ✓" : draft}
           </Caption1>
         )}
+        {sendStatus && !sending && (
+          <Caption1 role={sendStatus === "sent" ? "status" : "alert"}>
+            {sendStatus === "sent" ? "Sent ✓" : sendStatus}
+          </Caption1>
+        )}
       </div>
-      {open && (
-        <Textarea
-          aria-label={sent ? "Suggested follow-up" : "Suggested reply"}
-          value={props.reply}
-          onChange={(_, d) => props.onReplyChange(d.value)}
-          rows={6}
-          resize="vertical"
-        />
-      )}
     </Card>
   );
 }

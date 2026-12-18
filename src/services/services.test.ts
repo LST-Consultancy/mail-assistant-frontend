@@ -4,13 +4,16 @@ import { readSse } from "./api";
 import { env } from "./env";
 import { FIXTURE_MESSAGES, FIXTURE_SENT } from "./fixtures";
 import {
+  conversationStatus,
   fetchPaged,
+  FOLLOW_UP_AFTER_MS,
   followUpThreads,
   graphFetch,
   groupThreads,
   IGNORED_CATEGORY,
   isNoise,
   listIgnored,
+  recipientRole,
   setIgnored,
 } from "./graph";
 
@@ -182,6 +185,38 @@ describe("noise, ignore and follow-ups", () => {
       (t) => t.conversationId
     );
     expect(inbox.filter((c) => sent.includes(c))).toEqual([]);
+  });
+});
+
+describe("conversation status and recipient role", () => {
+  const me = "me@contoso.com";
+  const who = (address: string) => ({ emailAddress: { name: "", address } });
+  it("recipientRole reads To, then CC, else BCC", () => {
+    const m = FIXTURE_MESSAGES[0];
+    expect(recipientRole(m, "ME@contoso.com")).toBe("to");
+    expect(recipientRole({ ...m, toRecipients: [], ccRecipients: [who(me)] }, me)).toBe("cc");
+    expect(recipientRole({ ...m, toRecipients: [who("x@y.com")], ccRecipients: [] }, me)).toBe(
+      "bcc"
+    );
+  });
+  it("maps thread kind, needsReply, age and follow-up count to a status", () => {
+    const [inbox] = groupThreads(FIXTURE_MESSAGES, me, FIXTURE_SENT);
+    const [c7] = followUpThreads(FIXTURE_SENT, FIXTURE_MESSAGES, me); // sent 4 days ago
+    expect(c7.unanswered).toBe(1);
+    expect(conversationStatus(inbox, true)).toBe("reply");
+    expect(conversationStatus(inbox, false)).toBe("done");
+    expect(conversationStatus(c7, false)).toBe("done");
+    expect(conversationStatus(c7, true)).toBe("followup");
+    const sentAt = Date.parse(c7.latest.sentDateTime!);
+    expect(conversationStatus(c7, true, sentAt + FOLLOW_UP_AFTER_MS - 1)).toBe("waiting");
+    const nudge = {
+      ...FIXTURE_SENT[1],
+      id: "s3",
+      sentDateTime: new Date(sentAt + 1000).toISOString(),
+    };
+    const [twice] = followUpThreads([nudge, ...FIXTURE_SENT], FIXTURE_MESSAGES, me);
+    expect(twice.unanswered).toBe(2);
+    expect(conversationStatus(twice, true, sentAt + 2000)).toBe("followup_sent");
   });
 });
 

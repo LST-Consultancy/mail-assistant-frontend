@@ -4,12 +4,11 @@ Mail Assistant adds a ribbon button to Outlook that opens a side panel. The pane
 
 > **AI provider:** the paired backend uses OpenAI. The API key stays on the backend; never put it in this add-in's `.env` (its values are inlined into the bundle).
 
-**It never sends email.** Every mailbox action is an explicit click by the user:
+**It never sends email on its own.** Every mailbox action is an explicit click by the user:
 - **Open as reply** opens Outlook's own reply window.
 - **Create drafts** saves drafts to the Drafts folder.
+- **Send** on a digest card sends that one reply (Graph `/reply`) after a confirmation dialog. This needs the `Mail.Send` permission.
 - **Insert** and **Replace body** edit the draft that is open.
-
-The code contains no Graph `send` call.
 
 `REQUIREMENTS.md` is the spec and the source of truth. Its section 16 lists the decisions taken and where the build differs from the spec.
 
@@ -19,7 +18,7 @@ Stack: React 18 + TypeScript + Fluent UI v9, webpack (official yo office templat
 
 ```
 Outlook task pane ── MSAL (NAA, or Office dialog fallback) ──► Entra ID
-     │  Graph token ──► Microsoft Graph   (read mail, thread, createReply drafts)
+     │  Graph token ──► Microsoft Graph   (read mail, thread, createReply drafts, reply send)
      │  API token   ──► Backend /api/*    (trimmed email text only, never Graph tokens)
 ```
 

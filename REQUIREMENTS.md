@@ -135,7 +135,7 @@ Accounts: Microsoft 365 work/school accounts are required. Personal Outlook.com 
 - **Fallback:** for clients without NAA support (check `Office.context.requirements.isSetSupported("NestedAppAuth", "1.1")`), use MSAL with the Office Dialog API popup flow.
 - **Entra ID app registration** (document the steps in the README):
   - SPA redirect URI: `brk-multihub://<add-in-domain>` (NAA broker format; verify current format) plus `https://localhost:3000` for dev
-  - Delegated Graph permissions: `User.Read`, `Mail.ReadWrite` (needed for createReply drafts; `Mail.Read` only if drafts are disabled)
+  - Delegated Graph permissions: `User.Read`, `Mail.ReadWrite` (needed for createReply drafts; `Mail.Read` only if drafts are disabled), `Mail.Send` (digest Send button)
   - Expose an API scope `api://<client-id>/access_as_user` for the backend
 - **Backend auth:** validate the bearer token signature (JWKS), `aud`, `iss`, and expiry, and optionally an allow-list of tenant IDs (`ALLOWED_TENANT_IDS`).
 - Graph calls go **directly from the task pane** with the user's delegated token. The backend never receives Graph tokens. It only receives the trimmed email text it needs to analyze.
@@ -317,7 +317,11 @@ VITE_MAX_BODY_CHARS=6000
   - The backend runs ≤ 5 Claude calls at a time per batch of ≤ 10 threads, one call per thread, so one failure never sinks a batch.
   - The add-in sends batches one after another.
   - Failed items show "Couldn't analyze" with Retry.
-- **Overview request (section 8):** items also carry `needsReply`, so the overview can say who is waiting.
+- **Digest changes (4.3, client request Dec 2026):**
+  - The executive overview and `/api/digest/overview` are removed. Card summaries are capped at 4-5 lines.
+  - Every card always shows an editable suggested reply, plus a **Send** button that sends that one reply after a confirmation (Graph `/reply`, needs `Mail.Send`). Bulk "Create drafts" still never sends.
+  - Filters: status, last 24/48 hours, and To/CC/BCC (mail that reached the user through a list counts as BCC).
+  - Statuses: Reply required (incoming, needs an answer), Waiting for their response (the user's mail is unanswered for under 48 hours), Follow-up required (unanswered for 48 hours or more), Follow-up sent (2+ unanswered messages from the user, under 48 hours), Completed / no action (the AI says no answer is needed).
 - **Env names:** the build uses webpack, not Vite. The `VITE_*` names are kept for continuity and inlined by webpack's DefinePlugin.
 - **Extra env vars:**
   - `CLAUDE_EFFORT`

@@ -1,6 +1,5 @@
 import {
   Badge,
-  Body1,
   Button,
   Field,
   makeStyles,
@@ -15,7 +14,7 @@ import {
   tokens,
 } from "@fluentui/react-components";
 import { CopyRegular } from "@fluentui/react-icons";
-import { Fragment, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { Priority, Tone } from "../../types";
 
 export const useStyles = makeStyles({
@@ -146,39 +145,4 @@ export function DraftBox({
       <Textarea value={value} onChange={(_, d) => onChange(d.value)} resize="vertical" rows={10} aria-busy={streaming} />
     </Field>
   );
-}
-
-/** Minimal Markdown (## headings, - bullets, **bold**) rendered as React elements, no HTML injection. */
-export function Markdown({ text }: { text: string }) {
-  const s = useStyles();
-  const inline = (line: string) =>
-    line.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
-      part.startsWith("**") && part.endsWith("**") ? <strong key={i}>{part.slice(2, -2)}</strong> : <Fragment key={i}>{part}</Fragment>,
-    );
-  const blocks: ReactNode[] = [];
-  let bullets: string[] = [];
-  const flush = () => {
-    if (bullets.length)
-      blocks.push(
-        <ul className={s.list} key={blocks.length}>
-          {bullets.map((b, i) => (
-            <li key={i}>{inline(b)}</li>
-          ))}
-        </ul>,
-      );
-    bullets = [];
-  };
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (/^[-*] /.test(line)) {
-      bullets.push(line.slice(2));
-      continue;
-    }
-    flush();
-    if (!line) continue;
-    if (line.startsWith("#")) blocks.push(<Subtitle2 as="h4" key={blocks.length}>{inline(line.replace(/^#+\s*/, ""))}</Subtitle2>);
-    else blocks.push(<Body1 as="p" key={blocks.length}>{inline(line)}</Body1>);
-  }
-  flush();
-  return <div className={s.section}>{blocks}</div>;
 }

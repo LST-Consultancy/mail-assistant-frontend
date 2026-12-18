@@ -88,4 +88,9 @@ export interface DigestThread {
   latest: GraphMessage;
   email: Email;
   messageCount: number;
+  /** kind "sent" only: the user's messages since the last incoming one (2+ = a follow-up went out). */
+  unanswered?: number;
 }
+
+export type RecipientRole = "to" | "cc" | "bcc";
+export type ConversationStatus = "reply" | "waiting" | "followup" | "followup_sent" | "done";
